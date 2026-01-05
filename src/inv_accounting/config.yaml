@@ -1,0 +1,7 @@
+# src/config.yaml
+
+db_path: "assets.sqlite3" #  Future release. Currently, only csv export is tested.
+channel: "prod"
+#TODO: test PyPDF2 or pypdf as alternative text engine
+pdf_text_engine: "pdfplumber"  # "PyPDF2" (not tested) | "pdfplumber" (default)
+fx_source: "manual"
