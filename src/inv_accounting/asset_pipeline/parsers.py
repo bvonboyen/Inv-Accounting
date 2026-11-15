@@ -6,29 +6,44 @@ See LICENSE file at the root of this repository for details on the MIT License.
 
 import re
 from dataclasses import dataclass
-from typing import Dict, Optional
+import logging
+from typing import Any, Dict, Optional, Callable, Tuple
 from datetime import date
 import unicodedata
 import pandas as pd
 import sqlite3
 from dateutil.parser import parse as dtparse
 
+logger = logging.getLogger(__name__)
+
+#REQUIRED_FIELDS = ("unternehmensaktivitaet_typ", "dividende", "waehrung", "betrag")
+
+REQUIRED_FIELDS = ("unternehmensaktivitaet_typ", "dividende", "waehrung")
+
+
 @dataclass
 class Parsed:
-    """
-    Represents parsed transaction data.
+    """Parsed transaction data.
 
-    Args:
-        data (Dict): A dictionary containing the parsed data fields.
-
-    Returns:
-        None
+    Attributes:
+        data: Dictionary containing the parsed data fields.
 
     Raises:
-        ValueError: If any required field is missing or has an invalid format.
+        ValueError: If a required field is missing or empty.
     """
 
-    data: Dict
+    data: Dict[str, Any]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.data, dict):
+            raise ValueError(f"data must be a dict, got {type(self.data).__name__}")
+        empty = [
+            f for f in REQUIRED_FIELDS
+            if self.data.get(f) is None
+            or (isinstance(self.data[f], str) and not self.data[f].strip())
+        ]
+        if empty:
+            raise ValueError(f"Missing or empty required fields: {', '.join(empty)}")
 
 # Regular expression pattern for matching numbers with optional ' or , as thousands separators
 _NUM_RE = r"[0-9][0-9'., ]*"
@@ -37,6 +52,41 @@ RESERVED_PREFIXES = re.compile(
     r"^(Anzahl|Nominal|Valutadatum|Ausf[üu]hrungsdatum|Dividende|Kapitalgewinn|Zins|Betrag|Total|ISIN|NKN|Kontonummer|Titel|Für die Zahlung verwendeter Zinssatz)\b",
     re.IGNORECASE,
 )
+
+Activity = Optional[Tuple[str, float, str]]   # (typ, einheit, waehrung)
+
+# Only the keyword is case-insensitive; the currency code must stay uppercase
+_ACTIVITY_RE = r"(?i:(Dividende|Kapitalgewinn|Zins))"
+
+
+def _activity_value_first(txt: str) -> Activity:
+    """Old format: 'Dividende 0.264 USD' (incl. Zinssatz fallback)."""
+    m = re.search(rf"\b{_ACTIVITY_RE}\s+({_NUM_RE})\s+([A-Z]{{3}})\b", txt)
+    if m:
+        return m.group(1).capitalize(), _clean_amount(m.group(2)), m.group(3)
+
+    m = re.search(
+        rf"(?:Für|FÃ¼r)\s+die\s+Zahlung\s+verwendeter\s+Zinssatz\s+({_NUM_RE})\s+([A-Z]{{3}})\b",
+        txt,
+        re.IGNORECASE,
+    )
+    if m:
+        einheit = _clean_amount(m.group(1))
+        if einheit > 1.0:
+            logger.warning("Suspicious rate %s: dividing by 100", einheit)
+            einheit /= 100
+        return "Zins", einheit, m.group(2).upper()
+    return None
+
+
+def _activity_currency_first(txt: str) -> Activity:
+    """New format: 'Dividende pro Aktie USD 0.2669'."""
+    m = re.search(rf"\b{_ACTIVITY_RE}(?:\s+(?i:pro)\s+\w+)?\s+([A-Z]{{3}})\s+({_NUM_RE})", txt)
+    if m:
+        return m.group(1).capitalize(), _clean_amount(m.group(3)), m.group(2)
+    return None
+
+
 
 def _clean_amount(s: str) -> float:
     """
@@ -160,7 +210,7 @@ def _extract_qty(txt: str) -> Optional[float]:
         return _clean_amount(m_nom.group(1))
     return None
 
-def parse_swissquote(full_text: str) -> Optional[Parsed]:
+def _parse_swissquote(full_text: str, extract_activity: Callable[[str], Activity]) -> Optional[Parsed]:
     """
     Swissquote 'TRANSAKTIONSBELEG' für Dividende | Kapitalgewinn | Zins.
     Erkennt:
@@ -203,38 +253,11 @@ def parse_swissquote(full_text: str) -> Optional[Parsed]:
         return None
     valuta = dtparse(m_val.group(1), dayfirst=True).date()
 
-    # Aktivität + Einheitsbetrag + Währung
-    m_kind = re.search(
-        rf"\b(Dividende|Kapitalgewinn|Zins)\s+({_NUM_RE})\s+([A-Z]{{3}})\b",
-        txt,
-        re.IGNORECASE,
-    )
+    # Aktivität + Einheitsbetrag + Währung (format-specific)
     aktiv_typ = einheit = waehrung = None
-    if m_kind:
-        aktiv_typ = m_kind.group(1).capitalize()
-        einheit = _clean_amount(m_kind.group(2))
-        waehrung = m_kind.group(3).upper()
-    else:
-        # Alternative Schreibweise für Zins:
-        m_zinssatz = re.search(
-            rf"Für\s+die\s+Zahlung\s+verwendeter\s+Zinssatz\s+({_NUM_RE})\s+([A-Z]{{3}})\b",
-            txt,
-            re.IGNORECASE,
-        )
-        if not m_zinssatz: 
-            # second try, as normalization and generalization didn't work
-            m_zinssatz = re.search(
-                rf"FÃ¼r\s+die\s+Zahlung\s+verwendeter\s+Zinssatz\s+({_NUM_RE})\s+([A-Z]{{3}})\b",
-                txt,
-                re.IGNORECASE,
-            )
-        if m_zinssatz:
-            aktiv_typ = "Zins"
-            einheit = _clean_amount(m_zinssatz.group(1))
-            if einheit > 1.0 :
-                print("Suspicious rate: check division by 100, if ok")
-                einheit = einheit / 100 
-            waehrung = m_zinssatz.group(2).upper()
+    activity = extract_activity(txt)
+    if activity:
+        aktiv_typ, einheit, waehrung = activity
 
     # Wechselkurs (optional)
     m_wk = re.search(
@@ -285,25 +308,40 @@ def parse_swissquote(full_text: str) -> Optional[Parsed]:
 
     return Parsed(data=data)
 
+def parse_swissquote_v1(full_text: str) -> Optional[Parsed]:
+    """Swissquote, old layout: '<Aktivität> <Wert> <CCY>'."""
+    return _parse_swissquote(full_text, _activity_value_first)
+
+
+def parse_swissquote_v2(full_text: str) -> Optional[Parsed]:
+    """Swissquote, new layout (from 2025): '<Aktivität> pro Aktie <CCY> <Wert>'."""
+    return _parse_swissquote(full_text, _activity_currency_first)
+
+
 TEMPLATES = [
-    parse_swissquote,
+    parse_swissquote_v1,
+    parse_swissquote_v2,
 ]
 
 def route_and_parse(full_text: str) -> Optional[Parsed]:
-    """
-    Routes the given full text to one of the provided parsing templates and returns the parsed result.
+    """Route the text to the first template that parses it successfully.
+
+    Each template is tried in order. A template that raises ``ValueError``
+    is treated as a non-match and the next one is tried.
 
     Args:
-        full_text (str): The full text to parse.
+        full_text: The full text to parse.
 
     Returns:
-        Optional[Parsed]: The parsed result if a matching template is found, otherwise None.
-
-    Raises:
-        None
+        The parsed result from the first matching template, or None if no
+        template matches.
     """
     for tpl in TEMPLATES:
-        parsed = tpl(full_text)
-        if parsed:
+        try:
+            parsed = tpl(full_text)
+        except ValueError as exc:
+            logger.debug("Template %s rejected input: %s", getattr(tpl, "__name__", tpl), exc)
+            continue
+        if parsed is not None:
             return parsed
     return None
